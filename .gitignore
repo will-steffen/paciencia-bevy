@@ -1,0 +1,8 @@
+/target
+
+/android/target/
+*.jks
+*.keystore
+*.apk
+*.idsig
+/chaves/

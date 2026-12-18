@@ -1,0 +1,11 @@
+- ok - Melhorar detecção de jogo travado
+- ok - Iniciar com a distribuição das cartas a partir de um monte na parte de baixo da tela
+- ok - Iniciar uma nova partida primeira faz as cartas que estão espalhadas se juntarem em baixo, e depois serem distribuidas
+
+- defazer aumenta uma jogada no contador
+
+- 💡 Dicas inteligentes.
+- 🎯 Classificação de dificuldade.
+- 🏆 Desafios diários.
+- ok - 🔄 Detecção de partidas travadas.
+- ok - ⚡ Finalização automática.

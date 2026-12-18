@@ -1,0 +1,11 @@
+[package]
+name = "Paciencia"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "paciencia"
+
+[dependencies]
+bevy = "0.20.1"
+rand = { version = "0.10", default-features = false, features = ["sys_rng"] }
