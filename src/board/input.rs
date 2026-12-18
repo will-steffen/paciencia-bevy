@@ -9,7 +9,9 @@ use super::{
     layout::{Control, RestartChoice},
 };
 
-const DRAG_THRESHOLD: f32 = 6.0;
+const MOUSE_DRAG_THRESHOLD: f32 = 6.0;
+const TOUCH_DRAG_THRESHOLD: f32 = CARD_WIDTH * 0.10;
+const BUTTON_TOUCH_MARGIN: f32 = CARD_HEIGHT * 0.20;
 const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_secs(1);
 const FLIGHT_DURATION: Duration = Duration::from_millis(270);
 const DRAW_DURATION: Duration = Duration::from_millis(170);
@@ -88,6 +90,7 @@ pub(super) struct BoardInteraction {
     selected: Option<MoveSource>,
     pub(super) hint: Option<Action>,
     pub(super) no_hint: bool,
+    pub(super) stock_pressed: bool,
     pub(super) drag: Option<Drag>,
     pub(super) flight: Option<Flight>,
     pub(super) prompt: Option<Prompt>,
@@ -151,7 +154,7 @@ impl BoardInteraction {
 
         if let Some(source) = self.selected
             && let Some(destination) = hit.and_then(Hit::destination)
-            && self.fly_move(game, history, layout, source, destination)
+            && self.fly_move(game, history, layout, source, destination, None)
         {
             self.selected = None;
             return;
@@ -172,9 +175,58 @@ impl BoardInteraction {
         }
     }
 
+    fn button_at(
+        self,
+        game: &Game,
+        point: Vec2,
+        layout: BoardLayout,
+        touch: bool,
+    ) -> Option<(Hit, Rect)> {
+        let margin = if touch { BUTTON_TOUCH_MARGIN } else { 0.0 };
+        let contains = |rect: Rect| {
+            let extra = Vec2::Y * margin;
+            Rect::from_corners(rect.min - extra, rect.max + extra).contains(point)
+        };
+        if self.prompt.is_some() {
+            return RestartChoice::ALL.into_iter().find_map(|choice| {
+                let rect = layout.restart_choice(choice);
+                contains(rect).then_some((Hit::Restart(choice), rect))
+            });
+        }
+        let won = game.is_won();
+        for control in layout.controls(won) {
+            let rect = layout.control(control, won);
+            if contains(rect) {
+                return Some((Hit::Control(control), rect));
+            }
+        }
+        let stock = Rect::from_corners(
+            Vec2::new(layout.column_x(0), layout.piles_y()),
+            Vec2::new(
+                layout.column_x(0) + CARD_WIDTH,
+                layout.piles_y() + CARD_HEIGHT,
+            ),
+        );
+        if !won && contains(stock) && (!game.stock.is_empty() || !game.waste.is_empty()) {
+            return Some((Hit::Stock, stock));
+        }
+        let rect = layout.finish_button();
+        if !won && contains(rect) && game.can_finish() {
+            // The extended touch zone must never cover a playable card.
+            if !rect.contains(point) && self.hit(game, point, layout).is_some() {
+                return None;
+            }
+            return Some((Hit::Finish, rect));
+        }
+        None
+    }
+
     // Keep mouse hit testing pixel-precise. A touch can also land in the
     // gap next to a card, or on the unplayable back directly above it.
     fn touch_hit(self, game: &Game, point: Vec2, layout: BoardLayout) -> Option<Hit> {
+        if let Some((hit, _)) = self.button_at(game, point, layout, true) {
+            return Some(hit);
+        }
         let direct = self.hit(game, point, layout);
         if self.prompt.is_some() || game.is_won() {
             return direct;
@@ -266,6 +318,7 @@ impl BoardInteraction {
                 Landing::Stock
             },
             count: 1,
+            reveal: None,
             fast: self.finishing,
             started: Instant::now(),
         });
@@ -279,22 +332,37 @@ impl BoardInteraction {
         layout: BoardLayout,
         source: MoveSource,
         destination: MoveDestination,
+        drop_origin: Option<Vec2>,
     ) -> bool {
         if !game.can_move(source, destination) {
             return false;
         }
 
-        let origin = source_origin(game, source, layout);
+        let origin = drop_origin.unwrap_or_else(|| source_origin(game, source, layout));
         let (count, step) = match source {
             MoveSource::Tableau { column, first_card } => {
                 let pile = &game.tableau[column];
-                let (_, step) = layout
-                    .column(pile)
-                    .nth(first_card)
-                    .expect("validated source");
+                // A dragged run uses the preview spacing even in compressed columns.
+                let step = if drop_origin.is_some() {
+                    layout.revealed_step()
+                } else {
+                    layout
+                        .column(pile)
+                        .nth(first_card)
+                        .expect("validated source")
+                        .1
+                };
                 (pile.len() - first_card, step)
             }
             _ => (1, 0.0),
+        };
+        let reveal = match source {
+            MoveSource::Tableau { column, first_card }
+                if first_card > 0 && !game.tableau[column][first_card - 1].face_up =>
+            {
+                Some(column)
+            }
+            _ => None,
         };
         if !history.apply(game, |game| game.move_cards(source, destination)) {
             return false;
@@ -303,6 +371,7 @@ impl BoardInteraction {
             origin,
             step,
             destination: Landing::Pile(destination),
+            reveal,
             fast: self.finishing,
             count,
             started: Instant::now(),
@@ -313,7 +382,7 @@ impl BoardInteraction {
 
     fn begin_drag(&mut self, start: Press, point: Vec2, game: &Game, layout: BoardLayout) {
         if self.drag.is_none()
-            && point.distance_squared(start.point) >= DRAG_THRESHOLD * DRAG_THRESHOLD
+            && start.moved(point)
             && let Some(source) = start.hit.and_then(|hit| hit.source(game))
         {
             self.selected = None;
@@ -335,22 +404,42 @@ impl BoardInteraction {
         history: &mut History,
         last_click: &mut Option<CardClick>,
     ) {
-        let hit = if start.touch && self.drag.is_none() {
-            self.touch_hit(game, point, layout)
+        let previous_click = last_click.take();
+        if let Some(button @ (Hit::Control(_) | Hit::Restart(_) | Hit::Finish | Hit::Stock)) =
+            start.hit
+        {
+            if self
+                .button_at(game, point, layout, start.touch)
+                .is_some_and(|(hit, _)| hit == button)
+            {
+                self.click(Some(button), game, history, layout);
+            }
+            return;
+        }
+        // Small finger movements can cross into the next exposed card.
+        let hit = if start.touch && self.drag.is_none() && !start.moved(point) {
+            start.hit
         } else {
             self.hit(game, point, layout)
         };
-        let previous_click = last_click.take();
         if let Some(drag) = self.drag.take() {
-            if let Some(destination) = drag
+            let moved = drag
                 .drop_target(point, game, layout)
                 .or_else(|| hit.and_then(Hit::destination))
-            {
-                history.apply(game, |game| game.move_cards(drag.source, destination));
+                .is_some_and(|destination| {
+                    self.fly_move(
+                        game,
+                        history,
+                        layout,
+                        drag.source,
+                        destination,
+                        Some(point - drag.offset),
+                    )
+                });
+            if !moved {
+                self.flight = Some(drag.return_flight(point, game, layout));
             }
-        } else if hit == start.hit
-            && point.distance_squared(start.point) < DRAG_THRESHOLD * DRAG_THRESHOLD
-        {
+        } else if hit == start.hit && !start.moved(point) {
             let source = hit.and_then(|hit| hit.source(game));
             let now = Instant::now();
             if let Some(source) = source
@@ -360,7 +449,7 @@ impl BoardInteraction {
                 })
             {
                 if let Some(destination) = game.automatic_destination(source) {
-                    self.fly_move(game, history, layout, source, destination);
+                    self.fly_move(game, history, layout, source, destination, None);
                 }
                 return;
             }
@@ -380,6 +469,7 @@ pub(super) struct Flight {
     pub(super) step: f32,
     pub(super) destination: Landing,
     pub(super) count: usize,
+    pub(super) reveal: Option<usize>,
     fast: bool,
     started: Instant,
 }
@@ -388,6 +478,7 @@ pub(super) struct Flight {
 pub(super) enum Landing {
     Stock,
     Waste,
+    ReturnWaste,
     Pile(MoveDestination),
 }
 
@@ -395,7 +486,7 @@ impl Flight {
     pub(super) fn progress(self) -> f32 {
         let duration = match self.destination {
             Landing::Stock | Landing::Waste => DRAW_DURATION,
-            Landing::Pile(_) => FLIGHT_DURATION,
+            Landing::Pile(_) | Landing::ReturnWaste => FLIGHT_DURATION,
         };
         let speed = if self.fast { 3.0 } else { 1.0 };
         (speed * self.started.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.0)
@@ -420,6 +511,26 @@ pub(super) struct Drag {
 pub(super) struct DragPreview;
 
 impl Drag {
+    // Returning cards are already in their original piles in the model.
+    fn return_flight(self, point: Vec2, game: &Game, layout: BoardLayout) -> Flight {
+        let (destination, count) = match self.source {
+            MoveSource::Waste => (Landing::ReturnWaste, 1),
+            MoveSource::Foundation(suit) => (Landing::Pile(MoveDestination::Foundation(suit)), 1),
+            MoveSource::Tableau { column, first_card } => (
+                Landing::Pile(MoveDestination::Tableau(column)),
+                game.tableau[column].len() - first_card,
+            ),
+        };
+        Flight {
+            origin: point - self.offset,
+            step: layout.revealed_step(),
+            destination,
+            count,
+            reveal: None,
+            fast: false,
+            started: Instant::now(),
+        }
+    }
     fn drop_target(
         self,
         pointer: Vec2,
@@ -471,6 +582,17 @@ struct Press {
     point: Vec2,
 }
 
+impl Press {
+    fn moved(self, point: Vec2) -> bool {
+        let limit = if self.touch {
+            TOUCH_DRAG_THRESHOLD
+        } else {
+            MOUSE_DRAG_THRESHOLD
+        };
+        point.distance_squared(self.point) >= limit * limit
+    }
+}
+
 struct CardClick {
     source: MoveSource,
     at: Instant,
@@ -480,6 +602,7 @@ struct CardClick {
 // must not invalidate the board's visual state.
 #[derive(Default, Resource)]
 pub(super) struct Pointer {
+    pub(super) pressed_button: Option<Rect>,
     touch_point: Option<Vec2>,
     cursor: Option<Vec2>,
     finger: Option<u64>,
@@ -545,6 +668,7 @@ pub(super) fn update_pointer(
             .is_some_and(|t| t.phase != super::deal::Phase::Idle)
     {
         events.clear();
+        next.stock_pressed = false;
         *pointer = Pointer::default();
         interaction.set_if_neq(next);
         return;
@@ -566,6 +690,7 @@ pub(super) fn update_pointer(
                 match e.phase {
                     TouchPhase::Started if pointer.finger.is_none() => {
                         pointer.finger = Some(e.id);
+                        pointer.touch_point = point;
                         pointer.press = point.map(|point| Press {
                             touch: true,
                             hit: next.touch_hit(&game, point, *layout),
@@ -596,6 +721,11 @@ pub(super) fn update_pointer(
                         pointer.press = None;
                         if e.phase == TouchPhase::Canceled {
                             pointer.last_click = None;
+                            if let (Some(drag), Some(p)) =
+                                (next.drag, pointer.touch_point.or(point))
+                            {
+                                next.flight = Some(drag.return_flight(p, &game, *layout));
+                            }
                         }
                         pointer.touch_point = None;
                         next.drag = None;
@@ -609,7 +739,12 @@ pub(super) fn update_pointer(
                     next.begin_drag(start, point, &game, *layout);
                 }
             }
-            WindowEvent::CursorLeft(event) if event.window == window_id => {
+            WindowEvent::CursorLeft(event)
+                if event.window == window_id && pointer.finger.is_none() =>
+            {
+                if let (Some(drag), Some(p)) = (next.drag, pointer.cursor.and_then(to_board)) {
+                    next.flight = Some(drag.return_flight(p, &game, *layout));
+                }
                 *pointer = Pointer::default();
                 next.drag = None;
             }
@@ -665,6 +800,20 @@ pub(super) fn update_pointer(
             _ => {}
         }
     }
+    if pointer.is_changed() {
+        let pressed = pointer.press.and_then(|start| {
+            let point = if start.touch {
+                pointer.touch_point
+            } else {
+                pointer.cursor.and_then(to_board)
+            }
+            .unwrap_or(start.point);
+            let (hit, bounds) = next.button_at(&game, point, *layout, start.touch)?;
+            (Some(hit) == start.hit).then_some((hit, bounds))
+        });
+        next.stock_pressed = matches!(pressed, Some((Hit::Stock, _)));
+        pointer.pressed_button = pressed.map(|(_, bounds)| bounds);
+    }
     interaction.set_if_neq(next);
 }
 
@@ -714,7 +863,7 @@ pub(super) fn play_finish(
     match action {
         Action::Stock => ui.turn_stock(&mut game, &mut history, *layout),
         Action::Move(from, to) => {
-            ui.fly_move(&mut game, &mut history, *layout, from, to);
+            ui.fly_move(&mut game, &mut history, *layout, from, to, None);
         }
     }
     if ui.flight.is_none() {
@@ -953,6 +1102,13 @@ mod tests {
                 };
                 ui.begin_drag(start, release, &actual, layout);
                 ui.release(start, release, &mut actual, layout, &mut history, &mut None);
+                let flight = ui.flight.unwrap();
+                assert_eq!(flight.origin, release - drag.offset);
+                assert_eq!(
+                    flight.destination,
+                    Landing::Pile(MoveDestination::Tableau(1))
+                );
+                assert_eq!(flight.count, 1);
                 assert_eq!(actual.tableau[1].last().unwrap().card, game.waste[0]);
                 assert!(actual.waste.is_empty());
                 assert_eq!(history.moves(), 1);
@@ -1078,7 +1234,14 @@ mod tests {
             assert!(ui.active_source().is_none());
             assert_eq!(game, before);
             assert_eq!(history.moves(), i);
-            ui.click(Some(Hit::Stock), &mut game, &mut history, layout);
+            let start = Press {
+                touch: true,
+                hit: Some(Hit::Stock),
+                point: Vec2::new(layout.column_x(0) + 5., layout.piles_y() - 20.),
+            };
+            let end = start.point + Vec2::new(80., CARD_HEIGHT + 40.);
+            assert_eq!(ui.touch_hit(&game, start.point, layout), start.hit);
+            ui.release(start, end, &mut game, layout, &mut history, &mut None);
             assert!(ui.hint.is_none());
             assert_eq!(history.moves(), i + 1);
         }
@@ -1356,6 +1519,165 @@ mod tests {
     }
 
     #[test]
+    fn small_touch_drift_keeps_the_original_card_for_double_tap() {
+        let (layout, _) = BoardLayout::fit(Vec2::new(390., 844.));
+        let mut game = Game::deal(&mut SmallRng::seed_from_u64(42));
+        game.waste = vec![Card {
+            rank: Rank::Ace,
+            suit: Suit::Hearts,
+        }];
+        let point = Vec2::new(layout.column_x(1) + 2., layout.piles_y() + 32.);
+        let start = Press {
+            point,
+            hit: Some(Hit::Waste),
+            touch: true,
+        };
+        let end = point - Vec2::X * (CARD_WIDTH * 0.099);
+        let mut ui = BoardInteraction::default();
+        let mut history = History::default();
+        let mut last = None;
+        assert!(start.moved(point + Vec2::X * (CARD_WIDTH * 0.101)));
+        assert!(
+            Press {
+                touch: false,
+                ..start
+            }
+            .moved(end)
+        );
+        assert_eq!(ui.touch_hit(&game, end, layout), Some(Hit::Stock));
+        for _ in 0..2 {
+            ui.begin_drag(start, end, &game, layout);
+            assert!(ui.drag.is_none());
+            ui.release(start, end, &mut game, layout, &mut history, &mut last);
+        }
+        assert_eq!(history.moves(), 1);
+        assert_eq!(game.foundations[Suit::Hearts as usize].len(), 1);
+    }
+
+    #[test]
+    fn button_press_tracks_exit_reentry_and_release_for_touch_and_mouse() {
+        use super::super::{BACKDROP, CREAM, RULE, draw_control_button, update_button_colors};
+        use bevy::input::touch::{TouchInput, TouchPhase};
+        for touch in [true, false] {
+            for action in [Hit::Control(Control::NewGame), Hit::Stock] {
+                let stock = action == Hit::Stock;
+                let layout = BoardLayout::default();
+                let new_game = layout.control(Control::NewGame, false);
+                let top = Vec2::new(layout.column_x(0), layout.piles_y());
+                let rect = if stock {
+                    Rect::from_corners(top, top + Vec2::new(CARD_WIDTH, CARD_HEIGHT))
+                } else {
+                    new_game
+                };
+                let mut app = App::new();
+                app.add_message::<WindowEvent>()
+                    .init_resource::<Pointer>()
+                    .init_resource::<BoardInteraction>()
+                    .init_resource::<History>()
+                    .insert_resource(layout)
+                    .insert_resource(Game::deal(&mut SmallRng::seed_from_u64(42)))
+                    .add_systems(Update, (update_pointer, update_button_colors).chain());
+                let window = app
+                    .world_mut()
+                    .spawn((Window::default(), PrimaryWindow))
+                    .id();
+                let size = layout.size();
+                app.world_mut().spawn((
+                    Board,
+                    ComputedNode {
+                        size,
+                        inverse_scale_factor: 1.,
+                        ..default()
+                    },
+                    UiGlobalTransform::from_translation(size / 2.),
+                ));
+                app.world_mut()
+                    .commands()
+                    .spawn(Node::default())
+                    .with_children(|ui| {
+                        draw_control_button(
+                            ui,
+                            new_game,
+                            "Nova Partida",
+                            &Handle::default(),
+                            16.,
+                            (BACKDROP, RULE, CREAM),
+                        )
+                    });
+                let mut buttons = app
+                    .world_mut()
+                    .query_filtered::<&BackgroundColor, With<super::super::ButtonStyle>>();
+                let mut labels = app.world_mut().query::<&TextColor>();
+                let mut event = |phase, point: Vec2, pressed| {
+                    let position = point + Vec2::ONE;
+                    let world = app.world_mut();
+                    if touch {
+                        world.write_message(WindowEvent::TouchInput(TouchInput {
+                            phase,
+                            window,
+                            position,
+                            id: 1,
+                            force: None,
+                        }));
+                    } else {
+                        world.write_message(WindowEvent::CursorMoved(CursorMoved {
+                            position,
+                            window,
+                            delta: None,
+                        }));
+                        if phase != TouchPhase::Moved {
+                            world.write_message(WindowEvent::MouseButtonInput(MouseButtonInput {
+                                window,
+                                button: MouseButton::Left,
+                                state: if phase == TouchPhase::Started {
+                                    ButtonState::Pressed
+                                } else {
+                                    ButtonState::Released
+                                },
+                            }));
+                        }
+                    }
+                    app.update();
+                    let world = app.world();
+                    assert_eq!(
+                        world.resource::<BoardInteraction>().stock_pressed,
+                        stock && pressed
+                    );
+                    let pressed = pressed && !stock;
+                    assert_eq!(
+                        buttons.single(world).unwrap().0,
+                        if pressed { CREAM } else { BACKDROP }
+                    );
+                    assert_eq!(
+                        labels.single(world).unwrap().0,
+                        if pressed { BACKDROP } else { CREAM }
+                    );
+                    world.resource::<BoardInteraction>().prompt
+                };
+                let from = rect.min + Vec2::new(3., if touch { -28. } else { 2. });
+                let to = rect.max + Vec2::new(-3., if touch { 28. } else { -2. });
+                let outside = rect.center() + Vec2::Y * (rect.height() / 2. + 30.);
+                event(TouchPhase::Started, outside, false);
+                event(TouchPhase::Moved, to, false);
+                assert_eq!(event(TouchPhase::Ended, to, false), None);
+                event(TouchPhase::Started, from, true);
+                assert_eq!(event(TouchPhase::Ended, outside, false), None);
+                event(TouchPhase::Started, from, true);
+                event(TouchPhase::Moved, outside, false);
+                event(TouchPhase::Moved, to, true);
+                assert_eq!(
+                    event(TouchPhase::Ended, to, false),
+                    (!stock).then_some(Prompt::Restart)
+                );
+                assert_eq!(
+                    app.world().resource::<History>().moves(),
+                    usize::from(stock)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn continuous_touch_keeps_board_entities_and_moves_only_the_preview() {
         use super::super::{rebuild_board, setup_board};
         use bevy::input::touch::{TouchInput, TouchPhase};
@@ -1407,7 +1729,7 @@ mod tests {
         };
         app.world_mut().write_message_batch([
             touch(TouchPhase::Started, 0.0),
-            touch(TouchPhase::Moved, 12.0),
+            touch(TouchPhase::Moved, 24.0),
         ]);
         app.update();
         let world = app.world_mut();
@@ -1419,7 +1741,7 @@ mod tests {
         let mut rebuilds = 0;
         let start = Instant::now();
         for frame in 1..=120 {
-            let dx = 12.0 + frame as f32 * 2.0;
+            let dx = 24.0 + frame as f32 * 2.0;
             app.world_mut().write_message(touch(TouchPhase::Moved, dx));
             app.update();
             let world = app.world();
@@ -1766,6 +2088,149 @@ mod tests {
     }
 
     #[test]
+    fn lifted_cards_are_drawn_once_and_only_a_valid_move_flips_the_card_below() {
+        use super::super::{FlipSide, FlyingCard, animate_cards, rebuild_board, setup_board};
+        let layout = BoardLayout::default();
+        let mut game = Game::deal(&mut SmallRng::seed_from_u64(42));
+        game.tableau = default();
+        game.stock.clear();
+        let entry = |rank, suit, face_up| TableauCard {
+            card: Card { rank, suit },
+            face_up,
+        };
+        game.tableau[0] = vec![
+            entry(Rank::Two, Suit::Clubs, false),
+            entry(Rank::Queen, Suit::Hearts, true),
+            entry(Rank::Jack, Suit::Clubs, true),
+        ];
+        game.tableau[1] = vec![entry(Rank::King, Suit::Spades, true)];
+        let source = MoveSource::Tableau {
+            column: 0,
+            first_card: 1,
+        };
+        let drag = Drag {
+            source,
+            offset: Vec2::splat(10.),
+        };
+        let mut ui = BoardInteraction {
+            drag: Some(drag),
+            ..default()
+        };
+        let mut app = App::new();
+        app.init_resource::<Assets<Font>>()
+            .init_resource::<History>()
+            .insert_resource(layout)
+            .insert_resource(game.clone())
+            .insert_resource(ui)
+            .add_systems(Startup, setup_board)
+            .add_systems(Update, (rebuild_board, animate_cards).chain());
+        app.update();
+        let mut labels = app.world_mut().query::<&Text>();
+        let mut flying = app.world_mut().query::<&FlyingCard>();
+        let mut sides = app.world_mut().query::<(&FlipSide, &Visibility)>();
+        let count = |labels: &mut QueryState<&Text>, world: &World, label: &str| {
+            labels.iter(world).filter(|text| text.0 == label).count()
+        };
+        assert_eq!(count(&mut labels, app.world(), "Q♥"), 1);
+        assert_eq!(count(&mut labels, app.world(), "J♣"), 1);
+        assert_eq!(count(&mut labels, app.world(), "2♣"), 0);
+        // The empty diamond foundation also displays this glyph.
+        let diamonds_before = count(&mut labels, app.world(), "♦");
+        assert_eq!(diamonds_before, 2);
+        ui.drag = None;
+        ui.flight = Some(drag.return_flight(Vec2::splat(50.), &game, layout));
+        app.insert_resource(ui);
+        app.update();
+        assert_eq!(flying.iter(app.world()).count(), 2);
+        assert_eq!(sides.iter(app.world()).count(), 0);
+        assert_eq!(count(&mut labels, app.world(), "Q♥"), 1);
+        assert_eq!(count(&mut labels, app.world(), "2♣"), 0);
+        ui.flight = None;
+        assert!(ui.fly_move(
+            &mut game,
+            &mut History::default(),
+            layout,
+            source,
+            MoveDestination::Tableau(1),
+            None
+        ));
+        app.insert_resource(game).insert_resource(ui);
+        app.update();
+        assert_eq!(
+            flying
+                .iter(app.world())
+                .filter(|f| f.flip && f.from == f.to)
+                .count(),
+            1
+        );
+        for (side, visibility) in sides.iter(app.world()) {
+            assert_eq!(side.front, *visibility == Visibility::Hidden);
+        }
+        app.world_mut()
+            .resource_mut::<BoardInteraction>()
+            .flight
+            .as_mut()
+            .unwrap()
+            .started = Instant::now() - FLIGHT_DURATION;
+        app.update();
+        for (side, visibility) in sides.iter(app.world()) {
+            assert_eq!(side.front, *visibility != Visibility::Hidden);
+        }
+        app.world_mut().resource_mut::<BoardInteraction>().flight = None;
+        app.update();
+        assert_eq!(count(&mut labels, app.world(), "2♣"), 1);
+        assert_eq!(count(&mut labels, app.world(), "♦"), diamonds_before - 1);
+        assert_eq!(flying.iter(app.world()).count(), 0);
+    }
+
+    #[test]
+    fn waste_drag_exposes_previous_card_and_returns_without_turning_over() {
+        use super::super::{FlyingCard, rebuild_board, setup_board};
+        let layout = BoardLayout::default();
+        let mut game = Game::deal(&mut SmallRng::seed_from_u64(42));
+        game.tableau = default();
+        game.waste = [Rank::Two, Rank::Three, Rank::Four, Rank::Five]
+            .map(|rank| Card {
+                rank,
+                suit: Suit::Spades,
+            })
+            .to_vec();
+        let drag = Drag {
+            source: MoveSource::Waste,
+            offset: Vec2::splat(10.),
+        };
+        let mut ui = BoardInteraction {
+            drag: Some(drag),
+            ..default()
+        };
+        let mut app = App::new();
+        app.init_resource::<Assets<Font>>()
+            .init_resource::<History>()
+            .insert_resource(layout)
+            .insert_resource(game.clone())
+            .insert_resource(ui)
+            .add_systems(Startup, setup_board)
+            .add_systems(Update, rebuild_board);
+        app.update();
+        let mut labels = app.world_mut().query::<&Text>();
+        for label in ["4♠", "5♠"] {
+            assert_eq!(labels.iter(app.world()).filter(|t| t.0 == label).count(), 1);
+        }
+        ui.drag = None;
+        ui.flight = Some(drag.return_flight(Vec2::splat(50.), &game, layout));
+        app.insert_resource(ui);
+        app.update();
+        let route = app
+            .world_mut()
+            .query::<&FlyingCard>()
+            .single(app.world())
+            .unwrap();
+        assert!(!route.flip);
+        assert_eq!(route.to, source_origin(&game, drag.source, layout));
+        assert_eq!(labels.iter(app.world()).filter(|t| t.0 == "5♠").count(), 1);
+    }
+
+    #[test]
     fn click_to_move_animates_each_card_in_a_sequence() {
         use super::super::{FlyingCard, animate_cards, rebuild_board, setup_board};
 
@@ -1990,6 +2455,15 @@ mod tests {
             if destination == 1 {
                 assert_eq!(game, &original);
                 assert_eq!(app.world().resource::<History>().moves(), 0);
+                let mut ui = app.world_mut().resource_mut::<BoardInteraction>();
+                let flight = ui.flight.as_mut().unwrap();
+                assert_eq!(
+                    flight.destination,
+                    Landing::Pile(MoveDestination::Tableau(0))
+                );
+                assert_eq!(flight.count, 2);
+                assert_eq!(flight.reveal, None);
+                flight.started = Instant::now() - FLIGHT_DURATION;
             } else {
                 assert!(game.tableau[0][0].face_up);
                 assert_eq!(game.tableau[2], original.tableau[0][1..]);
@@ -2001,6 +2475,19 @@ mod tests {
             );
         }
 
+        // Finish the landing before sending the next input.
+        {
+            let mut ui = app.world_mut().resource_mut::<BoardInteraction>();
+            let flight = ui.flight.as_mut().unwrap();
+            assert_eq!(flight.count, 2);
+            assert_eq!(flight.step, layout.revealed_step());
+            assert_eq!(flight.reveal, Some(0));
+            assert_eq!(
+                flight.destination,
+                Landing::Pile(MoveDestination::Tableau(2))
+            );
+            flight.started = Instant::now() - FLIGHT_DURATION;
+        }
         let undo = CursorMoved {
             position: corner + (layout.control(Control::Undo, false).center() + Vec2::ONE) * scale,
             ..cursor(0)
@@ -2035,6 +2522,10 @@ mod tests {
             let game = app.world().resource::<Game>();
             if phase == TouchPhase::Canceled {
                 assert_eq!(game, &original);
+                let mut ui = app.world_mut().resource_mut::<BoardInteraction>();
+                let flight = ui.flight.as_mut().unwrap();
+                assert_eq!(flight.reveal, None);
+                flight.started = Instant::now() - FLIGHT_DURATION;
             } else {
                 assert_eq!(game.tableau[2], original.tableau[0][1..]);
             }

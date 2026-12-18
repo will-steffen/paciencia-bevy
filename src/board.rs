@@ -44,6 +44,7 @@ impl Plugin for BoardPlugin {
                     fit_board,
                     deal::advance,
                     rebuild_board,
+                    update_button_colors,
                     deal::animate,
                     position_drag_preview,
                     animate_cards,
@@ -195,7 +196,7 @@ struct ColumnView {
     cards: Vec<paciencia::game::TableauCard>,
     selected: Option<(usize, Accent)>,
     destination: Accent,
-    landing: usize,
+    hidden: usize,
 }
 
 struct BoardRegions {
@@ -249,7 +250,12 @@ fn rebuild_board(
     }
 
     let source = interaction.active_source();
-    let source_accent = selection_accent(*interaction);
+    let lifted = interaction.drag.map(|drag| drag.source);
+    let source_accent = if lifted.is_some() {
+        Accent::None
+    } else {
+        Accent::Selection
+    };
     let flight = interaction.flight;
     if reset {
         commands.entity(*board).despawn_related::<Children>();
@@ -347,7 +353,9 @@ fn rebuild_board(
         return;
     }
     let recycling = flight.is_some_and(|f| f.destination == Landing::Stock);
-    let stock_accent = if interaction.hint == Some(Action::Stock) {
+    let stock_accent = if interaction.stock_pressed {
+        Accent::StockPressed
+    } else if interaction.hint == Some(Action::Stock) {
         Accent::Destination
     } else {
         Accent::None
@@ -394,7 +402,10 @@ fn rebuild_board(
             }
         },
     );
-    let waste = &game.waste[game.waste.len().saturating_sub(VISIBLE_WASTE_CARDS)..];
+    let returning = flight.is_some_and(|f| f.destination == Landing::ReturnWaste);
+    let removed = usize::from(lifted == Some(MoveSource::Waste) || returning);
+    let waste = &game.waste[..game.waste.len() - removed];
+    let waste = &waste[waste.len().saturating_sub(VISIBLE_WASTE_CARDS)..];
     let drawing = flight.is_some_and(|flight| flight.destination == Landing::Waste);
     let accent = if source == Some(MoveSource::Waste) {
         source_accent
@@ -436,7 +447,8 @@ fn rebuild_board(
         let landing = flight.map_or(0, |flight| {
             flight.cards_landing_on(MoveDestination::Foundation(suit))
         });
-        let top = pile[..pile.len() - landing].last().copied();
+        let removed = usize::from(lifted == Some(MoveSource::Foundation(suit)));
+        let top = pile[..pile.len() - landing - removed].last().copied();
         regions.foundations[index].update(&mut commands, (top, accent), |ui| {
             if let Some(card) = top {
                 draw_face(
@@ -469,13 +481,21 @@ fn rebuild_board(
             _ => None,
         };
         let destination = destination_accent(&game, *interaction, target);
-        let landing = flight.map_or(0, |f| f.cards_landing_on(target));
+        // Omit cards carried by the preview or the animation layer.
+        let hidden = match lifted {
+            Some(MoveSource::Tableau { column, first_card }) if column == index => {
+                pile.len() - first_card
+            }
+            _ => flight.map_or(0, |f| {
+                f.cards_landing_on(target) + usize::from(f.reveal == Some(index))
+            }),
+        };
         let region = &mut regions.columns[index];
         if region.current.as_ref().is_some_and(|old| {
             old.cards == *pile
                 && old.selected == selected
                 && old.destination == destination
-                && old.landing == landing
+                && old.hidden == hidden
         }) {
             continue;
         }
@@ -483,10 +503,18 @@ fn rebuild_board(
             cards: pile.clone(),
             selected,
             destination,
-            landing,
+            hidden,
         };
         region.update(&mut commands, view, |ui| {
-            draw_column(ui, index, &game, &fonts.mono, *interaction, *layout);
+            draw_column(
+                ui,
+                index,
+                &game,
+                &fonts.mono,
+                *interaction,
+                *layout,
+                pile.len() - hidden,
+            );
         });
     }
     if interaction.finishing || game.can_finish() {
@@ -788,6 +816,38 @@ fn draw_controls(
     }
 }
 
+#[derive(Component)]
+struct ButtonStyle {
+    bounds: Rect,
+    fill: Color,
+    ink: Color,
+}
+
+fn update_button_colors(
+    pointer: Res<input::Pointer>,
+    mut buttons: Query<(Entity, &ButtonStyle, &mut BackgroundColor)>,
+    children: Query<&Children>,
+    mut labels: Query<&mut TextColor>,
+) {
+    for (button, style, mut background) in &mut buttons {
+        let pressed = pointer.pressed_button == Some(style.bounds);
+        let (fill, ink) = if pressed {
+            (style.ink, style.fill)
+        } else {
+            (style.fill, style.ink)
+        };
+        if background.0 == fill {
+            continue;
+        }
+        background.0 = fill;
+        for entity in children.iter_descendants(button) {
+            if let Ok(mut label) = labels.get_mut(entity) {
+                label.0 = ink;
+            }
+        }
+    }
+}
+
 fn draw_control_button(
     ui: &mut ChildSpawnerCommands,
     bounds: Rect,
@@ -802,6 +862,7 @@ fn draw_control_button(
             border_radius: BorderRadius::all(px(if bounds.height() >= 90. { 22. } else { 10. })),
             ..area(bounds.min.x, bounds.min.y, bounds.width(), bounds.height())
         },
+        ButtonStyle { bounds, fill, ink },
         BorderColor::all(border),
         BackgroundColor(fill),
     ))
@@ -812,7 +873,7 @@ fn draw_control_button(
 enum Accent {
     None,
     Selection,
-    DragOrigin,
+    StockPressed,
     Destination,
 }
 
@@ -820,16 +881,19 @@ impl Accent {
     fn border(self, ordinary: Color) -> (f32, Color) {
         match self {
             Self::None => (1.0, ordinary),
-            Self::Selection => (6.0, Color::srgb(0.06, 0.40, 1.0)),
-            Self::DragOrigin => (2.0, Color::srgb(0.49, 0.43, 0.31)),
+            Self::Selection | Self::StockPressed => (6.0, Color::srgb(0.06, 0.40, 1.0)),
             Self::Destination => (5.0, Color::srgb(0.96, 0.30, 0.32)),
         }
     }
 
     fn shadow(self) -> BoxShadow {
         match self {
-            Self::Destination => BoxShadow::new(
-                Color::srgba(0.98, 0.17, 0.24, 0.66),
+            Self::Destination | Self::StockPressed => BoxShadow::new(
+                if self == Self::StockPressed {
+                    Color::srgba(0.06, 0.40, 1.0, 0.72)
+                } else {
+                    Color::srgba(0.98, 0.17, 0.24, 0.66)
+                },
                 px(0.0),
                 px(0.0),
                 px(3.0),
@@ -860,14 +924,6 @@ fn destination_accent(
     }
 }
 
-fn selection_accent(interaction: BoardInteraction) -> Accent {
-    if interaction.drag.is_some() {
-        Accent::DragOrigin
-    } else {
-        Accent::Selection
-    }
-}
-
 fn draw_column(
     ui: &mut ChildSpawnerCommands,
     index: usize,
@@ -875,16 +931,13 @@ fn draw_column(
     font: &Handle<Font>,
     interaction: BoardInteraction,
     layout: BoardLayout,
+    visible: usize,
 ) {
     let pile = &game.tableau[index];
     let x = layout.column_x(index);
     let target = MoveDestination::Tableau(index);
     let source = interaction.active_source();
     let destination = destination_accent(game, interaction, target);
-    let landing = interaction
-        .flight
-        .map_or(0, |flight| flight.cards_landing_on(target));
-    let visible = pile.len() - landing;
     if visible == 0 {
         draw_slot(ui, x, layout.tableau_y(), None, font, destination);
         return;
@@ -899,7 +952,7 @@ fn draw_column(
         if entry.face_up {
             let accent = if matches!(source, Some(MoveSource::Tableau { column, first_card }) if column == index && first_card <= card_index)
             {
-                selection_accent(interaction)
+                Accent::Selection
             } else if card_index + 1 == pile.len() {
                 destination
             } else {
@@ -1027,10 +1080,7 @@ fn draw_face(
     let (width, border) = accent.border(Color::srgb(0.71, 0.69, 0.56));
     let label_size = (visible_height - width - 1.0).clamp(8.0, rank_size);
     let label_top = if visible_height >= 32.0 { 6.0 } else { 0.0 };
-    let fill = match accent {
-        Accent::DragOrigin => Color::srgb(0.65, 0.63, 0.55),
-        _ => CREAM,
-    };
+    let fill = CREAM;
     ui.spawn((
         card_area(position.x, position.y, width),
         BorderColor::all(border),
@@ -1060,6 +1110,7 @@ fn suit_ink(suit: Suit) -> Color {
 
 #[derive(Component)]
 struct FlyingCard {
+    flip: bool,
     from: Vec2,
     to: Vec2,
 }
@@ -1081,12 +1132,10 @@ fn draw_flight(
         area(0.0, 0.0, layout.size().x, layout.size().y),
     ))
     .with_children(|overlay| {
-        let flip = matches!(flight.destination, Landing::Waste | Landing::Stock);
-        let mut spawn_card = |index: usize, card, to, visible_height| {
-            let from = flight.origin + Vec2::new(0.0, index as f32 * flight.step);
+        let mut spawn_card = |from: Vec2, card, to, visible_height, flip: bool| {
             overlay
                 .spawn((
-                    FlyingCard { from, to },
+                    FlyingCard { from, to, flip },
                     UiTransform::from_xy(px(from.x), px(from.y)),
                     area(0.0, 0.0, CARD_WIDTH, CARD_HEIGHT),
                 ))
@@ -1122,20 +1171,34 @@ fn draw_flight(
                 });
         };
 
+        // Draw the newly exposed card underneath the moving run.
+        if let Some(column) = flight.reveal {
+            let pile = &game.tableau[column];
+            let (y, height) = layout.column(pile).last().unwrap();
+            let at = Vec2::new(layout.column_x(column), y);
+            spawn_card(at, pile.last().unwrap().card, at, height, true);
+        }
         match flight.destination {
             Landing::Stock => {
                 let card = game.stock[0];
                 spawn_card(
-                    0,
+                    flight.origin,
                     card,
                     Vec2::new(layout.column_x(0), layout.piles_y()),
                     CARD_HEIGHT,
+                    true,
                 );
             }
-            Landing::Waste => {
+            Landing::Waste | Landing::ReturnWaste => {
                 let card = *game.waste.last().expect("drawn card is in the discard");
                 let to = Vec2::new(layout.waste_top_x(game.waste.len()), layout.piles_y());
-                spawn_card(0, card, to, CARD_HEIGHT);
+                spawn_card(
+                    flight.origin,
+                    card,
+                    to,
+                    CARD_HEIGHT,
+                    flight.destination == Landing::Waste,
+                );
             }
             Landing::Pile(MoveDestination::Tableau(column)) => {
                 let pile = &game.tableau[column];
@@ -1146,10 +1209,11 @@ fn draw_flight(
                     .enumerate()
                 {
                     spawn_card(
-                        index,
+                        flight.origin + Vec2::Y * (index as f32 * flight.step),
                         entry.card,
                         Vec2::new(layout.column_x(column), y),
                         height,
+                        false,
                     );
                 }
             }
@@ -1158,7 +1222,7 @@ fn draw_flight(
                     .last()
                     .expect("card has landed in the model");
                 let to = Vec2::new(layout.foundation_x(suit), layout.piles_y());
-                spawn_card(0, card, to, CARD_HEIGHT);
+                spawn_card(flight.origin, card, to, CARD_HEIGHT, false);
             }
         }
     });
@@ -1172,15 +1236,15 @@ fn animate_cards(
     if let Some(flight) = interaction.flight {
         let t = flight.progress();
         let eased = t * t * (3.0 - 2.0 * t);
-        let flip = matches!(flight.destination, Landing::Waste | Landing::Stock);
         for (card, mut transform) in &mut cards {
             let position = card.from.lerp(card.to, eased);
             transform.translation = Val2::px(position.x, position.y);
-            if flip {
+            if card.flip {
                 transform.scale.x = (std::f32::consts::PI * t).cos().abs().max(0.02);
             }
         }
-        if flip {
+        if flight.reveal.is_some() || matches!(flight.destination, Landing::Waste | Landing::Stock)
+        {
             for (side, mut visibility) in &mut sides {
                 let visible =
                     if side.front == ((t >= 0.5) != (flight.destination == Landing::Stock)) {
